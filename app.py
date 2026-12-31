@@ -1,9 +1,9 @@
 import streamlit as st
 import pypdf
-from google import genai
 import faiss
 import numpy as np
 from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 import time
 
 # पेज सेटिंग
@@ -12,22 +12,27 @@ st.set_page_config(page_title="Generative AI - PDF Q&A Assistant", page_icon="�
 st.title("📄 Generative AI – PDF Q&A Assistant")
 st.write("कोणतीही PDF अपलोड करा, प्रश्न विचारा आणि पेज नंबर संदर्भासह (Source References) अचूक उत्तर मिळवा.")
 
-# साइडबार सेटिंग
+# साइडबार माहिती (कोणत्याही API Key ची गरज नाही)
 with st.sidebar:
-    st.header("⚙️ Configuration")
-    api_key = st.text_input("Enter Google Gemini API Key:", type="password")
+    st.header("⚙️ System Info")
+    st.success("🟢 Open-Source Offline AI Active (No API Key Required)")
     if st.button("🗑️ Clear Session"):
         st.session_state.clear()
         st.rerun()
     st.markdown("---")
-    st.info("ℹ️ **RAG Pipeline:** PyPDF + SentenceTransformers + FAISS + Gemini AI")
+    st.info("ℹ️ **RAG Pipeline:** PyPDF + MiniLM Embeddings + FAISS + Google Flan-T5 Generative AI")
 
-# Embedding मॉडेल लोड करणे
+# दोन्ही AI मॉडेल्स लोड करणे (एकदाच लोड होतात)
 @st.cache_resource
-def load_embedder():
-    return SentenceTransformer('all-MiniLM-L6-v2')
+def load_models():
+    embedder = SentenceTransformer('all-MiniLM-L6-v2')
+    model_name = "google/flan-t5-small"
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    generator = AutoModelForSeq2SeqLM.from_pretrained(model_name)
+    return embedder, tokenizer, generator
 
-embedder = load_embedder()
+with st.spinner("AI मॉडेल्स तयार होत आहेत (पहिल्यांदा फक्त ३० सेकंद लागतील)..."):
+    embedder, tokenizer, generator = load_models()
 
 # PDF अपलोड बॉक्स
 uploaded_file = st.file_uploader("Upload your PDF document", type=["pdf"])
@@ -72,71 +77,39 @@ if uploaded_file is not None:
             question = st.text_input("❓ तुमचा प्रश्न विचारा (Ask a question from the PDF):")
             
             if st.button("🔍 Ask Assistant"):
-                if not api_key:
-                    st.error("⚠️ कृपया डाव्या बाजूच्या Sidebar मध्ये तुमची Gemini API Key टाका!")
-                elif not question.strip():
+                if not question.strip():
                     st.warning("⚠️ कृपया आधी प्रश्न टाईप करा.")
                 else:
                     start_time = time.time()
                     with st.spinner("संबंधित माहिती शोधत आहे आणि उत्तर तयार करत आहे..."):
                         q_embedding = embedder.encode([question])
-                        distances, indices = st.session_state.index.search(np.array(q_embedding).astype('float32'), k=3)
+                        distances, indices = st.session_state.index.search(np.array(q_embedding).astype('float32'), k=2)
                         
                         retrieved_texts = []
                         source_pages = set()
                         for idx in indices[0]:
                             if idx < len(st.session_state.chunks):
-                                retrieved_texts.append(f"[Page {st.session_state.metadata[idx]}]: {st.session_state.chunks[idx]}")
+                                retrieved_texts.append(st.session_state.chunks[idx])
                                 source_pages.add(st.session_state.metadata[idx])
                         
-                        context = "\n\n".join(retrieved_texts)
+                        context = " ".join(retrieved_texts)
                         
-                        prompt = f"""You are a helpful PDF Q&A Assistant. Answer the user's question strictly based ONLY on the provided context below. 
-If the answer is not present in the context, clearly say: "The uploaded PDF does not contain sufficient information to answer this question."
-
-Context:
-{context}
-
-Question: {question}
-Answer:"""
+                        # Generative AI उत्तर तयार करणे
+                        prompt = f"Answer the question based on the context below.\n\nContext: {context}\n\nQuestion: {question}\nAnswer:"
+                        inputs = tokenizer(prompt, return_tensors="pt", max_length=512, truncation=True)
+                        outputs = generator.generate(**inputs, max_new_tokens=150)
+                        answer = tokenizer.decode(outputs[0], skip_special_tokens=True)
                         
-                        client = genai.Client(api_key=api_key.strip())
+                        elapsed_time = round(time.time() - start_time, 2)
                         
-                        # उपलब्ध असलेले फ्री मॉडेल आपोआप तपासणे
-                        models_to_try = [
-                            'gemini-2.5-flash-lite',
-                            'gemini-2.0-flash',
-                            'gemini-2.0-flash-lite',
-                            'gemini-1.5-flash',
-                            'gemini-2.5-flash'
-                        ]
+                        st.markdown("### 💡 उत्तर (Answer):")
+                        st.write(answer)
                         
-                        response = None
-                        last_error = ""
-                        for model_name in models_to_try:
-                            try:
-                                response = client.models.generate_content(
-                                    model=model_name,
-                                    contents=prompt,
-                                )
-                                if response and response.text:
-                                    break
-                            except Exception as model_err:
-                                last_error = str(model_err)
-                                continue
+                        sorted_pages = sorted(list(source_pages))
+                        st.info(f"📚 **Source References (Page Numbers):** Page {', '.join(map(str, sorted_pages))} | ⏱️ **Response Time:** {elapsed_time} sec")
                         
-                        if response and response.text:
-                            elapsed_time = round(time.time() - start_time, 2)
-                            st.markdown("### 💡 उत्तर (Answer):")
-                            st.write(response.text)
-                            
-                            sorted_pages = sorted(list(source_pages))
-                            st.info(f"📚 **Source References (Page Numbers):** Page {', '.join(map(str, sorted_pages))} | ⏱️ **Response Time:** {elapsed_time} sec")
-                            
-                            with st.expander("🔍 पाहिलेला संदर्भ मजकूर पहा (Retrieved Context)"):
-                                st.text(context)
-                        else:
-                            st.error(f"❌ सर्व मॉडेल्सचा कोटा संपला आहे. कृपया नवीन Gmail ने API Key बनवा. तपशील: {last_error}")
+                        with st.expander("🔍 पाहिलेला संदर्भ मजकूर पहा (Retrieved Context)"):
+                            st.text("\n\n".join(retrieved_texts))
 
     except Exception as e:
         st.error(f"❌ Error: {str(e)}")
