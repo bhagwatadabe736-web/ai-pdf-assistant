@@ -1,6 +1,7 @@
 streamlit
 pypdf
-google-genai
 faiss-cpu
 sentence-transformers
+transformers
+torch
 protobuf==4.25.3
