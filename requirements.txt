@@ -1,3 +1,6 @@
 streamlit
 pypdf
-groq
+google-genai
+faiss-cpu
+sentence-transformers
+protobuf==4.25.3
