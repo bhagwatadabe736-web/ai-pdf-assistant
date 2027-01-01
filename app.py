@@ -1,115 +1,143 @@
+import re
 import streamlit as st
-import pypdf
-import faiss
-import numpy as np
-from sentence_transformers import SentenceTransformer
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-import time
+from pypdf import PdfReader
+from groq import Groq
 
-# पेज सेटिंग
-st.set_page_config(page_title="Generative AI - PDF Q&A Assistant", page_icon="📄", layout="centered")
+st.set_page_config(page_title="AI PDF Assistant", page_icon="📄", layout="centered")
 
-st.title("📄 Generative AI – PDF Q&A Assistant")
-st.write("कोणतीही PDF अपलोड करा, प्रश्न विचारा आणि पेज नंबर संदर्भासह (Source References) अचूक उत्तर मिळवा.")
+st.title("📄 Intelligent PDF Question Answering Assistant")
+st.write("कोणतीही PDF अपलोड करा आणि त्यातून नेमके व अचूक उत्तर (Page Number सह), सारांश किंवा Quiz मिळवा!")
 
-# साइडबार माहिती (कोणत्याही API Key ची गरज नाही)
+# बॅकग्राउंडला सुरक्षितरीत्या API Key घेणे (स्क्रीनवर काहीही टाकावे लागणार नाही)
+try:
+    api_key = st.secrets["GROQ_API_KEY"]
+except Exception:
+    api_key = ""
+
+# प्रत्येक पानाचा मजकूर स्वतंत्रपणे वाचणे
+def extract_pages_from_pdfs(pdf_files):
+    pages_data = []
+    for pdf in pdf_files:
+        reader = PdfReader(pdf)
+        for page_num, page in enumerate(reader.pages):
+            text = page.extract_text()
+            if text and text.strip():
+                pages_data.append({
+                    "file": pdf.name,
+                    "page": page_num + 1,
+                    "text": text.strip()
+                })
+    return pages_data
+
+# प्रश्नाशी संबंधित नेमकी पाने शोधणे (Smart Keyword Ranking)
+def find_relevant_pages(pages_data, question, top_k=6):
+    q_words = set(re.findall(r'\w+', question.lower()))
+    stop_words = {"what", "is", "the", "a", "an", "in", "on", "of", "for", "to", "and", "how", "why", "explain", "tell", "me", "about"}
+    keywords = q_words - stop_words
+
+    scored_pages = []
+    for item in pages_data:
+        page_lower = item["text"].lower()
+        score = sum(page_lower.count(word) for word in keywords)
+        scored_pages.append((score, item))
+
+    # सर्वात जास्त जुळणारी पाने वर घेणे
+    scored_pages.sort(key=lambda x: x[0], reverse=True)
+    selected = [item for score, item in scored_pages[:top_k]]
+
+    # जर कोणताही शब्द थेट जुळला नाही तर पहिली काही पाने घेणे
+    if not selected:
+        selected = pages_data[:top_k]
+
+    context = ""
+    for item in selected:
+        context += f"\n--- [File: {item['file']} | Page {item['page']}] ---\n{item['text']}\n"
+    return context[:24000]
+
+# AI ला अचूक उत्तर देण्यासाठी कॉल करणे
+def ask_groq(prompt_text):
+    client = Groq(api_key=api_key.strip())
+    chat_completion = client.chat.completions.create(
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict, factual PDF Question Answering Assistant. "
+                    "Answer the user's question ONLY using the provided PDF text. "
+                    "Read the exact question carefully and answer specifically what is asked. "
+                    "Do NOT give unrelated information. Do NOT guess or make up facts. "
+                    "Always mention the exact Page Number in brackets like (Page 3). "
+                    "If the answer is not in the provided text, say: 'दिलेल्या PDF मध्ये या प्रश्नाचे उत्तर उपलब्ध नाही.'"
+                )
+            },
+            {"role": "user", "content": prompt_text}
+        ],
+        model="openai/gpt-oss-20b",
+        temperature=0.0,  # शून्य कल्पनाशक्ती - फक्त १००% अचूक उत्तर!
+    )
+    return chat_completion.choices[0].message.content
+
+# डाव्या बाजूला PDF अपलोड
 with st.sidebar:
-    st.header("⚙️ System Info")
-    st.success("🟢 Open-Source Offline AI Active (No API Key Required)")
-    if st.button("🗑️ Clear Session"):
-        st.session_state.clear()
-        st.rerun()
-    st.markdown("---")
-    st.info("ℹ️ **RAG Pipeline:** PyPDF + MiniLM Embeddings + FAISS + Google Flan-T5 Generative AI")
+    st.header("📂 1. PDF अपलोड करा")
+    uploaded_files = st.file_uploader("तुमच्या PDF निवडा", type=["pdf"], accept_multiple_files=True)
 
-# दोन्ही AI मॉडेल्स लोड करणे (एकदाच लोड होतात)
-@st.cache_resource
-def load_models():
-    embedder = SentenceTransformer('all-MiniLM-L6-v2')
-    model_name = "google/flan-t5-small"
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    generator = AutoModelForSeq2SeqLM.from_pretrained(model_name)
-    return embedder, tokenizer, generator
-
-with st.spinner("AI मॉडेल्स तयार होत आहेत (पहिल्यांदा फक्त ३० सेकंद लागतील)..."):
-    embedder, tokenizer, generator = load_models()
-
-# PDF अपलोड बॉक्स
-uploaded_file = st.file_uploader("Upload your PDF document", type=["pdf"])
-
-if uploaded_file is not None:
-    try:
-        if "processed_file" not in st.session_state or st.session_state.processed_file != uploaded_file.name:
-            with st.spinner("PDF वाचत आहे आणि Vector Index तयार करत आहे..."):
-                reader = pypdf.PdfReader(uploaded_file)
-                chunks = []
-                metadata = []
-                
-                for page_num, page in enumerate(reader.pages):
-                    text = page.extract_text()
-                    if text and text.strip():
-                        step = 400
-                        for i in range(0, len(text), step):
-                            chunk = text[i:i+500].strip()
-                            if len(chunk) > 30:
-                                chunks.append(chunk)
-                                metadata.append(page_num + 1)
-                
-                if not chunks:
-                    st.error("❌ Error: या PDF मध्ये वाचण्यायोग्य मजकूर आढळला नाही.")
+    if uploaded_files:
+        if "pages_data" not in st.session_state or st.button("🔄 PDF पुन्हा प्रोसेस करा"):
+            with st.spinner("PDF वाचणे सुरू आहे..."):
+                pages = extract_pages_from_pdfs(uploaded_files)
+                st.session_state.pages_data = pages
+                if len(pages) == 0:
+                    st.error("⚠️ या PDF मध्ये वाचता येण्यासारखा मजकूर नाही (ही Scanned/Photo PDF असू शकते). कृपया Text PDF अपलोड करा.")
                 else:
-                    embeddings = embedder.encode(chunks)
-                    dimension = embeddings.shape[1]
-                    index = faiss.IndexFlatL2(dimension)
-                    index.add(np.array(embeddings).astype('float32'))
-                    
-                    st.session_state.chunks = chunks
-                    st.session_state.metadata = metadata
-                    st.session_state.index = index
-                    st.session_state.processed_file = uploaded_file.name
-                    st.session_state.total_pages = len(reader.pages)
-                    st.success(f"✅ Document Ready! एकूण {len(reader.pages)} पाने आणि {len(chunks)} चंक्स प्रोसेस झाले आहेत.")
-        else:
-            st.success(f"✅ Document Ready! ({st.session_state.processed_file} - {st.session_state.total_pages} पाने)")
+                    st.success(f"✅ एकूण {len(pages)} पाने यशस्वीरित्या वाचली गेली आहेत!")
 
-        if "index" in st.session_state:
-            st.markdown("---")
-            question = st.text_input("❓ तुमचा प्रश्न विचारा (Ask a question from the PDF):")
-            
-            if st.button("🔍 Ask Assistant"):
-                if not question.strip():
-                    st.warning("⚠️ कृपया आधी प्रश्न टाईप करा.")
-                else:
-                    start_time = time.time()
-                    with st.spinner("संबंधित माहिती शोधत आहे आणि उत्तर तयार करत आहे..."):
-                        q_embedding = embedder.encode([question])
-                        distances, indices = st.session_state.index.search(np.array(q_embedding).astype('float32'), k=2)
-                        
-                        retrieved_texts = []
-                        source_pages = set()
-                        for idx in indices[0]:
-                            if idx < len(st.session_state.chunks):
-                                retrieved_texts.append(st.session_state.chunks[idx])
-                                source_pages.add(st.session_state.metadata[idx])
-                        
-                        context = " ".join(retrieved_texts)
-                        
-                        # Generative AI उत्तर तयार करणे
-                        prompt = f"Answer the question based on the context below.\n\nContext: {context}\n\nQuestion: {question}\nAnswer:"
-                        inputs = tokenizer(prompt, return_tensors="pt", max_length=512, truncation=True)
-                        outputs = generator.generate(**inputs, max_new_tokens=150)
-                        answer = tokenizer.decode(outputs[0], skip_special_tokens=True)
-                        
-                        elapsed_time = round(time.time() - start_time, 2)
-                        
-                        st.markdown("### 💡 उत्तर (Answer):")
+# मुख्य स्क्रीन
+if "pages_data" in st.session_state and len(st.session_state.pages_data) > 0:
+    if not api_key:
+        st.error("⚠️ कृपया Streamlit Cloud च्या Secrets मध्ये 'GROQ_API_KEY' सेव्ह करा.")
+    else:
+        tab1, tab2, tab3 = st.tabs(["💬 प्रश्न विचारा", "📝 सारांश (Summary)", "🎯 सराव Quiz (MCQs)"])
+
+        # टॅब १: अचूक प्रश्नोत्तरे
+        with tab1:
+            question = st.text_input("PDF बद्दल तुमचा नेमका प्रश्न इथे लिहा:")
+            if st.button("उत्तर मिळवा", type="primary"):
+                if question.strip():
+                    with st.spinner("नेमके उत्तर शोधत आहे..."):
+                        relevant_context = find_relevant_pages(st.session_state.pages_data, question)
+                        prompt = f"""
+                        PDF मधील संदर्भ (Context):
+                        {relevant_context}
+
+                        युजरचा प्रश्न: {question}
+
+                        सूचना: फक्त वरील संदर्भातून युजरच्या प्रश्नाचे नेमके, मुद्देसूद उत्तर द्या आणि Page Number लिहा.
+                        """
+                        answer = ask_groq(prompt)
+                        st.markdown("### 🤖 अचूक उत्तर:")
                         st.write(answer)
-                        
-                        sorted_pages = sorted(list(source_pages))
-                        st.info(f"📚 **Source References (Page Numbers):** Page {', '.join(map(str, sorted_pages))} | ⏱️ **Response Time:** {elapsed_time} sec")
-                        
-                        with st.expander("🔍 पाहिलेला संदर्भ मजकूर पहा (Retrieved Context)"):
-                            st.text("\n\n".join(retrieved_texts))
+                else:
+                    st.warning("कृपया आधी प्रश्न लिहा.")
 
-    except Exception as e:
-        st.error(f"❌ Error: {str(e)}")
+        # टॅब २: सारांश
+        with tab2:
+            if st.button("संपूर्ण PDF चा सारांश तयार करा"):
+                with st.spinner("सारांश तयार होत आहे..."):
+                    full_sample = "\n".join([f"[Page {p['page']}] {p['text']}" for p in st.session_state.pages_data])[:24000]
+                    prompt = f"खालील PDF मजकुराचा मुद्देसूद (Bullet points) सारांश तयार करा:\n\n{full_sample}"
+                    summary = ask_groq(prompt)
+                    st.markdown("### 📌 महत्त्वाचा सारांश:")
+                    st.write(summary)
+
+        # टॅब ३: Quiz
+        with tab3:
+            if st.button("५ महत्त्वाचे MCQ प्रश्न तयार करा"):
+                with st.spinner("प्रश्नावली तयार होत आहे..."):
+                    full_sample = "\n".join([f"[Page {p['page']}] {p['text']}" for p in st.session_state.pages_data])[:24000]
+                    prompt = f"खालील PDF मजकुरावर आधारित ५ महत्त्वाचे बहुपर्यायी प्रश्न (MCQs) तयार करा आणि शेवटी त्यांची बरोबर उत्तरे द्या:\n\n{full_sample}"
+                    quiz = ask_groq(prompt)
+                    st.markdown("### 🧠 सरावासाठी प्रश्न:")
+                    st.write(quiz)
+else:
+    st.info("👈 सुरू करण्यासाठी डाव्या बाजूला तुमची PDF फाईल अपलोड करा.")
